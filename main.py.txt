@@ -1,0 +1,942 @@
+import os
+import sys
+import telebot
+from telebot import types
+from configparser import ConfigParser
+import threading
+import time
+import json
+from datetime import datetime
+from flask import Flask, request
+
+# Try to import mineflayer
+try:
+    from javascript import require, On
+    mineflayer = require('mineflayer')
+    MINEFLAYER_AVAILABLE = True
+    print("✅ Mineflayer loaded successfully!")
+except Exception as e:
+    print(f"⚠️ Warning: Mineflayer not available: {e}")
+    print("📝 Run in Shell: npm install mineflayer")
+    MINEFLAYER_AVAILABLE = False
+
+# ═══════════════════════════════════════════════════════
+# 🤖 Telegram Bot for Minecraft Bot Control v3.2 ENHANCED
+# ═══════════════════════════════════════════════════════
+
+config = ConfigParser()
+try:
+    config.read('config.ini', encoding='utf-8')
+except Exception as e:
+    print(f"❌ Error reading config.ini: {e}")
+    sys.exit(1)
+
+BOT_TOKEN = os.environ.get('BOT_TOKEN') or config.get('telegram', 'bot_token', fallback='')
+ADMIN_IDS_STR = os.environ.get('ADMIN_IDS') or config.get('telegram', 'admin_ids', fallback='')
+
+if not BOT_TOKEN or BOT_TOKEN == 'YOUR_BOT_TOKEN_HERE':
+    print("❌ Error: BOT_TOKEN not set!")
+    print("💡 Set BOT_TOKEN in config.ini or environment variable")
+    sys.exit(1)
+
+if not ADMIN_IDS_STR or ADMIN_IDS_STR == 'YOUR_TELEGRAM_ID_HERE':
+    print("❌ Error: ADMIN_IDS not set!")
+    print("💡 Set ADMIN_IDS in config.ini or environment variable")
+    sys.exit(1)
+
+ADMIN_IDS = [int(x.strip()) for x in ADMIN_IDS_STR.split(',') if x.strip().isdigit()]
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode='Markdown')
+app = Flask(__name__)
+
+class MinecraftBotController:
+    def __init__(self):
+        self.minecraft_bot = None
+        self.is_running = False
+        self.is_connecting = False
+        self.stop_requested = False
+        self.reconnect_attempts = 0
+        self.max_reconnect_attempts = 10
+        self.stats = {
+            'start_time': None,
+            'messages_sent': 0,
+            'messages_received': 0,
+            'deaths': 0,
+            'reconnects': 0,
+            'uptime': 0
+        }
+        self.chat_history = []
+        self.max_chat_history = 50
+        self.auto_reconnect = config.getboolean('bot', 'auto_reconnect', fallback=True)
+        self.reconnect_delay = config.getint('bot', 'reconnect_delay', fallback=10)
+        self.notification_chat_ids = set()
+        self.last_error = None
+        self.reconnect_lock = threading.Lock()
+        self.last_position = None
+        self.connected_players = set()
+
+    def add_chat_message(self, username, message):
+        """إضافة رسالة لسجل المحادثة"""
+        timestamp = datetime.now().strftime('%H:%M:%S')
+        self.chat_history.append(f"[{timestamp}] <{username}> {message}")
+        if len(self.chat_history) > self.max_chat_history:
+            self.chat_history.pop(0)
+
+    def create_bot_options(self):
+        """إنشاء خيارات الاتصال بالسيرفر"""
+        bot_options = {
+            'host': config.get('server', 'host'),
+            'port': int(config.get('server', 'port', fallback='25565')),
+            'username': config.get('bot', 'name'),
+            'version': config.get('server', 'java_version', fallback='1.20.4'),
+            'checkTimeoutInterval': 60000,
+            'hideErrors': False
+        }
+
+        # دعم السيرفرات المدفوعة
+        auth = config.get('server', 'auth', fallback='offline')
+        if auth == 'microsoft':
+            bot_options['auth'] = 'microsoft'
+        elif auth == 'mojang':
+            bot_options['auth'] = 'mojang'
+
+        return bot_options
+
+    def notify_admins(self, message):
+        """إرسال إشعار لجميع الأدمن"""
+        for chat_id in self.notification_chat_ids:
+            try:
+                bot.send_message(chat_id, f"🔔 {message}", parse_mode=None)
+            except Exception as e:
+                print(f"Failed to notify {chat_id}: {e}")
+
+    def safe_reconnect(self):
+        """إعادة اتصال آمنة مع منع التكرار"""
+        with self.reconnect_lock:
+            if self.is_connecting or self.stop_requested:
+                return
+
+            if self.reconnect_attempts >= self.max_reconnect_attempts:
+                self.notify_admins(f"❌ فشل الاتصال بعد {self.max_reconnect_attempts} محاولات!\nاستخدم /restart للمحاولة مرة أخرى.")
+                return
+
+            self.reconnect_attempts += 1
+            self.is_connecting = True
+
+            self.notify_admins(f"🔄 إعادة الاتصال... (المحاولة {self.reconnect_attempts}/{self.max_reconnect_attempts})")
+            time.sleep(self.reconnect_delay)
+
+            threading.Thread(target=self._do_reconnect, daemon=True).start()
+
+    def _do_reconnect(self):
+        """تنفيذ إعادة الاتصال الفعلي"""
+        try:
+            self.start_minecraft_bot()
+        except Exception as e:
+            print(f"Reconnect error: {e}")
+            self.last_error = str(e)
+        finally:
+            self.is_connecting = False
+
+    def start_minecraft_bot(self):
+        """بدء تشغيل بوت الماين كرافت"""
+        if not MINEFLAYER_AVAILABLE:
+            return False, "❌ Mineflayer غير مثبت!\n📝 قم بتشغيل: npm install mineflayer"
+
+        try:
+            if self.is_running:
+                return False, "⚠️ البوت يعمل بالفعل!"
+
+            self.stop_requested = False
+            bot_options = self.create_bot_options()
+
+            print(f"🔌 Connecting to {bot_options['host']}:{bot_options['port']} as {bot_options['username']}")
+
+            self.minecraft_bot = mineflayer.createBot(bot_options)
+            self.stats['start_time'] = time.time()
+
+            @On(self.minecraft_bot, "login")
+            def login(this):
+                self.is_running = True
+                self.reconnect_attempts = 0
+                self.last_error = None
+                self.notify_admins(f"✅ تم الاتصال بنجاح!\n🎮 السيرفر: {bot_options['host']}")
+                print(f"✅ Logged in as {self.minecraft_bot.username}")
+
+                time.sleep(3)
+
+                # تسجيل الدخول التلقائي
+                register_cmd = config.get('bot', 'register', fallback='')
+                login_cmd = config.get('bot', 'login', fallback='')
+
+                if register_cmd:
+                    print(f"📝 Sending register command...")
+                    self.minecraft_bot.chat(register_cmd)
+                    self.stats['messages_sent'] += 1
+                    time.sleep(2)
+
+                if login_cmd:
+                    print(f"🔐 Sending login command...")
+                    self.minecraft_bot.chat(login_cmd)
+                    self.stats['messages_sent'] += 1
+
+            @On(self.minecraft_bot, "error")
+            def error(err, *a):
+                error_msg = str(err)
+                self.last_error = error_msg
+                print(f"❌ ERROR: {error_msg}")
+                
+                # عدم إرسال إشعار للأخطاء المكررة
+                if not self.is_connecting:
+                    self.notify_admins(f"❌ خطأ: {error_msg[:100]}")
+                
+                self.is_running = False
+
+                if self.auto_reconnect and not self.stop_requested:
+                    self.stats['reconnects'] += 1
+                    self.safe_reconnect()
+
+            @On(self.minecraft_bot, "kicked")
+            def kicked(this, reason, *a):
+                try:
+                    kick_reason = str(reason) if reason else "Unknown reason"
+                    print(f"⚠️ Kicked: {kick_reason}")
+                    self.notify_admins(f"⚠️ تم طرد البوت من السيرفر!\nالسبب: {kick_reason}")
+                    self.last_error = f"Kicked: {kick_reason}"
+                    self.is_running = False
+
+                    if self.auto_reconnect and not self.stop_requested:
+                        self.stats['reconnects'] += 1
+                        self.safe_reconnect()
+                except Exception as e:
+                    print(f"Error in kicked handler: {e}")
+
+            @On(self.minecraft_bot, "end")
+            def end(this, reason=None, *a):
+                try:
+                    end_reason = str(reason) if reason else "Connection ended"
+                    print(f"🔌 Disconnected: {end_reason}")
+                    self.is_running = False
+
+                    if self.auto_reconnect and not self.stop_requested and not self.is_connecting:
+                        self.stats['reconnects'] += 1
+                        self.safe_reconnect()
+                except Exception as e:
+                    print(f"Error in end handler: {e}")
+
+            @On(self.minecraft_bot, "chat")
+            def handle_chat(this, username, message, *args):
+                try:
+                    if username == self.minecraft_bot.username:
+                        return
+
+                    self.stats['messages_received'] += 1
+                    self.add_chat_message(username, message)
+                    print(f"💬 <{username}> {message}")
+
+                    # أوامر داخل اللعبة
+                    if message.startswith(';pos'):
+                        p = self.minecraft_bot.entity.position
+                        self.last_position = p
+                        self.minecraft_bot.chat(f"📍 X:{p.x:.1f} Y:{p.y:.1f} Z:{p.z:.1f}")
+                        self.stats['messages_sent'] += 1
+
+                    elif message.startswith(';start'):
+                        self.minecraft_bot.chat('✅ بدأت الحركة!')
+                        self.minecraft_bot.setControlState('forward', True)
+                        self.minecraft_bot.setControlState('sprint', True)
+                        self.stats['messages_sent'] += 1
+
+                    elif message.startswith(';stop'):
+                        self.minecraft_bot.chat('⛔ توقفت!')
+                        self.minecraft_bot.clearControlStates()
+                        self.stats['messages_sent'] += 1
+
+                    elif message.startswith(';stats'):
+                        health = self.minecraft_bot.health
+                        food = self.minecraft_bot.food
+                        self.minecraft_bot.chat(f"💚 HP:{health}/20 🍖 Food:{food}/20")
+                        self.stats['messages_sent'] += 1
+
+                    elif message.startswith(';help'):
+                        self.minecraft_bot.chat("📖 Commands: ;pos ;start ;stop ;stats ;help")
+                        self.stats['messages_sent'] += 1
+
+                except Exception as e:
+                    print(f"Error in chat handler: {e}")
+
+            @On(self.minecraft_bot, "spawn")
+            def spawn(this):
+                try:
+                    print("🎮 Bot spawned in world!")
+                    self.minecraft_bot.chat("🎮 البوت جاهز!")
+                    self.stats['messages_sent'] += 1
+                except Exception as e:
+                    print(f"Error in spawn handler: {e}")
+
+            @On(self.minecraft_bot, "death")
+            def death(this):
+                try:
+                    self.stats['deaths'] += 1
+                    print(f"💀 Bot died (Total deaths: {self.stats['deaths']})")
+                    self.minecraft_bot.chat("💀 إعادة الإحياء...")
+                    self.notify_admins(f"💀 البوت مات! (إجمالي الموت: {self.stats['deaths']})")
+                    self.stats['messages_sent'] += 1
+                except Exception as e:
+                    print(f"Error in death handler: {e}")
+
+            @On(self.minecraft_bot, "playerJoined")
+            def player_joined(player):
+                try:
+                    username = player.username if hasattr(player, 'username') else str(player)
+                    print(f"👋 {username} joined the game")
+                    self.connected_players.add(username)
+                    self.notify_admins(f"👋 {username} انضم للعبة")
+                except Exception as e:
+                    print(f"Error in playerJoined handler: {e}")
+
+            @On(self.minecraft_bot, "playerLeft")
+            def player_left(player):
+                try:
+                    username = player.username if hasattr(player, 'username') else str(player)
+                    print(f"👋 {username} left the game")
+                    self.connected_players.discard(username)
+                    self.notify_admins(f"👋 {username} غادر اللعبة")
+                except Exception as e:
+                    print(f"Error in playerLeft handler: {e}")
+
+            return True, "✅ جاري الاتصال بالسيرفر..."
+
+        except Exception as e:
+            self.is_running = False
+            self.last_error = str(e)
+            print(f"❌ Failed to start bot: {e}")
+            return False, f"❌ خطأ في بدء البوت:\n`{str(e)[:200]}`"
+
+    def stop_minecraft_bot(self):
+        """إيقاف بوت الماين كرافت"""
+        try:
+            self.stop_requested = True
+            self.is_running = False
+            self.is_connecting = False
+
+            if self.minecraft_bot:
+                try:
+                    self.minecraft_bot.quit()
+                    print("🛑 Bot stopped")
+                    time.sleep(1)
+                except Exception as e:
+                    print(f"Error while stopping: {e}")
+
+            return True, "✅ تم إيقاف البوت بنجاح"
+        except Exception as e:
+            return False, f"❌ خطأ في إيقاف البوت: {e}"
+
+    def restart_minecraft_bot(self):
+        """إعادة تشغيل بوت الماين كرافت"""
+        print("🔄 Restarting bot...")
+        self.stop_minecraft_bot()
+        time.sleep(3)
+        self.reconnect_attempts = 0
+        self.last_error = None
+        return self.start_minecraft_bot()
+
+    def get_status(self):
+        """الحصول على حالة البوت"""
+        if not self.is_running or not self.minecraft_bot:
+            status = "🔴 *البوت غير متصل*\n\n"
+            
+            if self.last_error:
+                error_short = self.last_error[:150] + "..." if len(self.last_error) > 150 else self.last_error
+                status += f"❌ آخر خطأ:\n`{error_short}`\n\n"
+            
+            if self.reconnect_attempts > 0:
+                status += f"🔄 محاولات إعادة الاتصال: {self.reconnect_attempts}/{self.max_reconnect_attempts}\n\n"
+            
+            if self.is_connecting:
+                status += "⏳ جاري إعادة الاتصال...\n"
+            
+            status += "💡 استخدم /restart لإعادة المحاولة"
+            return status
+
+        try:
+            pos = self.minecraft_bot.entity.position
+            health = self.minecraft_bot.health
+            food = self.minecraft_bot.food
+            
+            # عدد اللاعبين
+            try:
+                players = len(self.minecraft_bot.players)
+            except:
+                players = len(self.connected_players)
+
+            # حساب وقت التشغيل
+            uptime = "N/A"
+            if self.stats['start_time']:
+                elapsed = time.time() - self.stats['start_time']
+                hours = int(elapsed // 3600)
+                minutes = int((elapsed % 3600) // 60)
+                seconds = int(elapsed % 60)
+                uptime = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+            status = f"""🟢 *البوت متصل*
+
+📍 *الموقع:*
+   X: `{pos.x:.2f}`
+   Y: `{pos.y:.2f}`
+   Z: `{pos.z:.2f}`
+
+💚 *الصحة:* {health}/20
+🍖 *الطعام:* {food}/20
+👥 *اللاعبين:* {players}
+
+⏱️ *وقت التشغيل:* `{uptime}`
+💬 *رسائل مرسلة:* {self.stats['messages_sent']}
+📨 *رسائل مستلمة:* {self.stats['messages_received']}
+💀 *عدد الموت:* {self.stats['deaths']}
+🔄 *إعادة الاتصال:* {self.stats['reconnects']}
+"""
+            return status
+        except Exception as e:
+            print(f"Error getting status: {e}")
+            return f"🔴 *خطأ في الحصول على الحالة*\n\n❌ {str(e)[:100]}"
+
+    def send_chat_message(self, message):
+        """إرسال رسالة للشات في اللعبة"""
+        if not self.is_running or not self.minecraft_bot:
+            return False, "⚠️ البوت غير متصل!"
+
+        try:
+            self.minecraft_bot.chat(message)
+            self.stats['messages_sent'] += 1
+            return True, f"✅ تم إرسال: `{message}`"
+        except Exception as e:
+            return False, f"❌ خطأ: {e}"
+
+    def get_chat_history(self):
+        """الحصول على سجل المحادثة"""
+        if not self.chat_history:
+            return "📭 لا توجد رسائل حتى الآن"
+        
+        history_text = "💬 *آخر 20 رسالة:*\n\n```\n"
+        history_text += "\n".join(self.chat_history[-20:])
+        history_text += "\n```"
+        return history_text
+
+controller = MinecraftBotController()
+
+# ═══════════════════════════════════════════════════════
+# 🎛️ Telegram Bot Commands
+# ═══════════════════════════════════════════════════════
+
+def is_admin(user_id):
+    """التحقق من صلاحيات الأدمن"""
+    return user_id in ADMIN_IDS
+
+def admin_only(func):
+    """ديكوريتر للأوامر الخاصة بالأدمن فقط"""
+    def wrapper(message):
+        if not is_admin(message.from_user.id):
+            bot.reply_to(message, "⛔ *ليس لديك صلاحية لاستخدام هذا الأمر!*")
+            return
+        return func(message)
+    return wrapper
+
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    """رسالة الترحيب"""
+    welcome_text = f"""🎮 *Minecraft Bot Controller v3.2*
+
+مرحباً! أنا بوت للتحكم في بوت الماين كرافت 24/7
+
+📡 *معلومات السيرفر:*
+🌐 Host: `{config.get('server', 'host')}`
+🔌 Port: `{config.get('server', 'port')}`
+🎮 Edition: Java (GeyserMC Support)
+🤖 Bot Name: `{config.get('bot', 'name')}`
+
+📚 استخدم /help لعرض جميع الأوامر
+"""
+    bot.reply_to(message, welcome_text)
+    controller.notification_chat_ids.add(message.chat.id)
+    print(f"New user started bot: {message.from_user.id}")
+
+@bot.message_handler(commands=['help'])
+def send_help(message):
+    """عرض قائمة المساعدة"""
+    help_text = """📖 *قائمة الأوامر:*
+
+🎮 *التحكم الأساسي:*
+/startbot - تشغيل البوت
+/stopbot - إيقاف البوت
+/restart - إعادة تشغيل البوت
+/status - حالة البوت والإحصائيات
+
+💬 *الشات والتحكم:*
+/chat <رسالة> - إرسال رسالة للشات
+/history - عرض آخر 20 رسالة
+/move - بدء الحركة للأمام
+/stopmove - إيقاف الحركة
+
+📊 *المعلومات:*
+/stats - إحصائيات مفصلة
+/position - موقع البوت الحالي
+/players - اللاعبين المتصلين
+/health - صحة وطعام البوت
+
+⚙️ *الإعدادات:*
+/config - عرض الإعدادات الحالية
+/notifications - تفعيل/تعطيل الإشعارات
+/debug - معلومات التشخيص (للأدمن)
+/ping - اختبار البوت
+
+💡 *أوامر داخل اللعبة:*
+`;pos` - موقع البوت
+`;start` - بدء الحركة
+`;stop` - إيقاف الحركة
+`;stats` - الصحة والطعام
+`;help` - عرض المساعدة
+"""
+    bot.reply_to(message, help_text)
+
+@bot.message_handler(commands=['startbot'])
+@admin_only
+def start_bot_cmd(message):
+    """تشغيل البوت"""
+    bot.reply_to(message, "⏳ *جاري تشغيل البوت...*")
+    
+    def start_thread():
+        success, msg = controller.start_minecraft_bot()
+        bot.send_message(message.chat.id, msg)
+    
+    threading.Thread(target=start_thread, daemon=True).start()
+
+@bot.message_handler(commands=['stopbot'])
+@admin_only
+def stop_bot_cmd(message):
+    """إيقاف البوت"""
+    success, msg = controller.stop_minecraft_bot()
+    bot.reply_to(message, msg)
+
+@bot.message_handler(commands=['restart'])
+@admin_only
+def restart_bot_cmd(message):
+    """إعادة تشغيل البوت"""
+    bot.reply_to(message, "⏳ *جاري إعادة تشغيل البوت...*\n\nقد يستغرق هذا بضع ثوانٍ...")
+    
+    def restart_thread():
+        controller.reconnect_attempts = 0
+        success, msg = controller.restart_minecraft_bot()
+        bot.send_message(message.chat.id, msg)
+    
+    threading.Thread(target=restart_thread, daemon=True).start()
+
+@bot.message_handler(commands=['status', 'stats'])
+def bot_status(message):
+    """عرض حالة البوت"""
+    status = controller.get_status()
+    bot.reply_to(message, status)
+
+@bot.message_handler(commands=['debug'])
+@admin_only
+def debug_info(message):
+    """معلومات التشخيص"""
+    debug_text = f"""🔧 *معلومات التشخيص:*
+
+🔌 *حالة الاتصال:*
+Status: {'🟢 متصل' if controller.is_running else '🔴 غير متصل'}
+Reconnecting: {'نعم' if controller.is_connecting else 'لا'}
+Stop Requested: {'نعم' if controller.stop_requested else 'لا'}
+Reconnect Attempts: {controller.reconnect_attempts}/{controller.max_reconnect_attempts}
+
+📡 *إعدادات السيرفر:*
+Host: `{config.get('server', 'host')}`
+Port: `{config.get('server', 'port')}`
+Version: `{config.get('server', 'java_version', fallback='1.20.4')}`
+Auth: `{config.get('server', 'auth', fallback='offline')}`
+
+⚙️ *إعدادات البوت:*
+Username: `{config.get('bot', 'name')}`
+Auto-Reconnect: {'✅' if controller.auto_reconnect else '❌'}
+Reconnect Delay: {controller.reconnect_delay}s
+Max Reconnects: {controller.max_reconnect_attempts}
+
+❌ *آخر خطأ:*
+`{controller.last_error[:150] if controller.last_error else 'لا يوجد'}...`
+
+🔔 *الإشعارات:*
+Active Chats: {len(controller.notification_chat_ids)}
+"""
+    bot.reply_to(message, debug_text)
+
+@bot.message_handler(commands=['chat'])
+@admin_only
+def send_chat(message):
+    """إرسال رسالة للشات"""
+    try:
+        chat_message = message.text.split(' ', 1)[1]
+        success, msg = controller.send_chat_message(chat_message)
+        bot.reply_to(message, msg)
+    except IndexError:
+        bot.reply_to(message, "❌ *الاستخدام الصحيح:*\n`/chat رسالتك هنا`")
+
+@bot.message_handler(commands=['history'])
+def chat_history(message):
+    """عرض سجل المحادثة"""
+    history = controller.get_chat_history()
+    bot.reply_to(message, history)
+
+@bot.message_handler(commands=['move'])
+@admin_only
+def start_moving(message):
+    """بدء الحركة"""
+    if not controller.is_running:
+        bot.reply_to(message, "❌ البوت غير متصل!")
+        return
+    try:
+        controller.minecraft_bot.setControlState('forward', True)
+        controller.minecraft_bot.setControlState('sprint', True)
+        bot.reply_to(message, "✅ *البوت بدأ الحركة للأمام!*")
+    except Exception as e:
+        bot.reply_to(message, f"❌ خطأ: `{e}`")
+
+@bot.message_handler(commands=['stopmove'])
+@admin_only
+def stop_moving(message):
+    """إيقاف الحركة"""
+    if not controller.is_running:
+        bot.reply_to(message, "❌ البوت غير متصل!")
+        return
+    try:
+        controller.minecraft_bot.clearControlStates()
+        bot.reply_to(message, "✅ *تم إيقاف الحركة!*")
+    except Exception as e:
+        bot.reply_to(message, f"❌ خطأ: `{e}`")
+
+@bot.message_handler(commands=['position', 'pos'])
+def get_position(message):
+    """الحصول على موقع البوت"""
+    if not controller.is_running:
+        bot.reply_to(message, "❌ البوت غير متصل!")
+        return
+    try:
+        pos = controller.minecraft_bot.entity.position
+        pos_text = f"""📍 *موقع البوت:*
+
+X: `{pos.x:.2f}`
+Y: `{pos.y:.2f}`
+Z: `{pos.z:.2f}`
+
+🧭 Coordinates: `{pos.x:.0f}, {pos.y:.0f}, {pos.z:.0f}`
+"""
+        bot.reply_to(message, pos_text)
+    except Exception as e:
+        bot.reply_to(message, f"❌ خطأ: `{e}`")
+
+@bot.message_handler(commands=['health'])
+def get_health(message):
+    """الحصول على الصحة والطعام"""
+    if not controller.is_running:
+        bot.reply_to(message, "❌ البوت غير متصل!")
+        return
+    try:
+        health = controller.minecraft_bot.health
+        food = controller.minecraft_bot.food
+        
+        health_bar = "❤️" * int(health / 2) + "🖤" * int((20 - health) / 2)
+        food_bar = "🍖" * int(food / 2) + "⬛" * int((20 - food) / 2)
+        
+        health_text = f"""💚 *حالة البوت:*
+
+{health_bar}
+💚 Health: {health}/20
+
+{food_bar}
+🍖 Food: {food}/20
+"""
+        bot.reply_to(message, health_text)
+    except Exception as e:
+        bot.reply_to(message, f"❌ خطأ: `{e}`")
+
+@bot.message_handler(commands=['players'])
+def get_players(message):
+    """عرض اللاعبين المتصلين"""
+    if not controller.is_running:
+        bot.reply_to(message, "❌ البوت غير متصل!")
+        return
+    try:
+        players = controller.minecraft_bot.players
+        player_list = [f"• `{p}`" for p in players.keys() if p != controller.minecraft_bot.username]
+        
+        if player_list:
+            players_text = f"👥 *اللاعبين المتصلين ({len(player_list)}):*\n\n" + "\n".join(player_list)
+        else:
+            players_text = "👥 *لا يوجد لاعبين متصلين حالياً*\n\n(البوت فقط متصل)"
+        
+        bot.reply_to(message, players_text)
+    except Exception as e:
+        bot.reply_to(message, f"❌ خطأ: `{e}`")
+
+@bot.message_handler(commands=['config'])
+def show_config(message):
+    """عرض الإعدادات"""
+    config_text = f"""⚙️ *الإعدادات الحالية:*
+
+🌐 *السيرفر:*
+Host: `{config.get('server', 'host')}`
+Port: `{config.get('server', 'port')}`
+Version: `{config.get('server', 'java_version', fallback='1.20.4')}`
+Edition: Java + GeyserMC
+
+🤖 *البوت:*
+Name: `{config.get('bot', 'name')}`
+Auto-Reconnect: {"✅ مفعّل" if controller.auto_reconnect else "❌ معطّل"}
+Reconnect Delay: {controller.reconnect_delay}s
+Max Reconnects: {controller.max_reconnect_attempts}
+
+🔔 *الإشعارات:*
+Status: {"✅ مفعّلة" if message.chat.id in controller.notification_chat_ids else "❌ معطّلة"}
+Active Chats: {len(controller.notification_chat_ids)}
+"""
+    bot.reply_to(message, config_text)
+
+@bot.message_handler(commands=['notifications'])
+def toggle_notifications(message):
+    """تفعيل/تعطيل الإشعارات"""
+    chat_id = message.chat.id
+    if chat_id in controller.notification_chat_ids:
+        controller.notification_chat_ids.remove(chat_id)
+        bot.reply_to(message, "🔕 *تم تعطيل الإشعارات*\n\nلن تصلك إشعارات حول أحداث البوت")
+    else:
+        controller.notification_chat_ids.add(chat_id)
+        bot.reply_to(message, "🔔 *تم تفعيل الإشعارات*\n\nسيتم إرسال إشعارات عند:\n• الاتصال/قطع الاتصال\n• انضمام/مغادرة اللاعبين\n• موت البوت\n• الأخطاء")
+
+@bot.message_handler(commands=['ping'])
+def ping_bot(message):
+    """اختبار استجابة البوت"""
+    bot.reply_to(message, "🏓 *Pong!*\n\n✅ البوت يعمل بشكل صحيح")
+
+# معالج الرسائل غير المعروفة
+@bot.message_handler(func=lambda message: True)
+def handle_unknown(message):
+    """معالجة الرسائل غير المعروفة"""
+    if message.text and not message.text.startswith('/'):
+        return  # تجاهل الرسائل العادية
+    
+    bot.reply_to(message, "❓ *أمر غير معروف*\n\nاستخدم /help لعرض قائمة الأوامر المتاحة")
+
+# ═══════════════════════════════════════════════════════
+# 🌐 Flask Webhook Routes
+# ═══════════════════════════════════════════════════════
+
+@app.route('/', methods=['GET'])
+def index():
+    """صفحة الحالة الرئيسية"""
+    status_color = "green" if controller.is_running else "red"
+    status_text = "Online ✅" if controller.is_running else "Offline ❌"
+    
+    uptime = "N/A"
+    if controller.stats['start_time'] and controller.is_running:
+        elapsed = time.time() - controller.stats['start_time']
+        hours = int(elapsed // 3600)
+        minutes = int((elapsed % 3600) // 60)
+        uptime = f"{hours}h {minutes}m"
+
+    return f"""
+    <!DOCTYPE html>
+    <html>
+        <head>
+            <title>Minecraft Bot Status</title>
+            <meta http-equiv="refresh" content="30">
+            <meta charset="UTF-8">
+            <style>
+                body {{
+                    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                    color: white;
+                    text-align: center;
+                    padding: 50px;
+                    margin: 0;
+                }}
+                .container {{
+                    background: rgba(255, 255, 255, 0.1);
+                    backdrop-filter: blur(10px);
+                    border-radius: 20px;
+                    padding: 40px;
+                    max-width: 600px;
+                    margin: 0 auto;
+                    box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.37);
+                }}
+                h1 {{ font-size: 2.5em; margin: 0; }}
+                .status {{
+                    color: {status_color};
+                    font-size: 2em;
+                    margin: 20px 0;
+                    font-weight: bold;
+                }}
+                .info {{
+                    background: rgba(255, 255, 255, 0.1);
+                    border-radius: 10px;
+                    padding: 20px;
+                    margin: 20px 0;
+                }}
+                .info-item {{
+                    margin: 10px 0;
+                    font-size: 1.1em;
+                }}
+                .footer {{
+                    margin-top: 30px;
+                    font-size: 0.9em;
+                    opacity: 0.8;
+                }}
+            </style>
+        </head>
+        <body>
+            <div class="container">
+                <h1>🤖 Minecraft Bot Controller</h1>
+                <div class="status">{status_text}</div>
+                
+                <div class="info">
+                    <div class="info-item"><strong>🌐 Server:</strong> {config.get('server', 'host')}:{config.get('server', 'port')}</div>
+                    <div class="info-item"><strong>🤖 Bot Name:</strong> {config.get('bot', 'name')}</div>
+                    <div class="info-item"><strong>⏱️ Uptime:</strong> {uptime}</div>
+                    <div class="info-item"><strong>💬 Messages Sent:</strong> {controller.stats['messages_sent']}</div>
+                    <div class="info-item"><strong>💀 Deaths:</strong> {controller.stats['deaths']}</div>
+                    <div class="info-item"><strong>🔄 Reconnects:</strong> {controller.stats['reconnects']}</div>
+                </div>
+                
+                <div class="footer">
+                    <p>📱 Send /start to your Telegram bot</p>
+                    <p>🔄 Auto-refresh every 30 seconds</p>
+                    <p>v3.2 Enhanced Edition</p>
+                </div>
+            </div>
+        </body>
+    </html>
+    """
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """نقطة فحص الصحة"""
+    return {
+        'status': 'ok',
+        'bot_running': controller.is_running,
+        'uptime': time.time() - controller.stats['start_time'] if controller.stats['start_time'] else 0
+    }
+
+@app.route('/' + BOT_TOKEN, methods=['POST'])
+def webhook():
+    """معالج الويب هوك"""
+    if request.headers.get('content-type') == 'application/json':
+        json_string = request.get_data().decode('utf-8')
+        update = telebot.types.Update.de_json(json_string)
+        bot.process_new_updates([update])
+        return '', 200
+    else:
+        return 'Invalid request', 403
+
+def setup_webhook():
+    """إعداد الويب هوك"""
+    try:
+        bot.remove_webhook()
+        time.sleep(1)
+
+        # محاولة الحصول على URL من متغيرات البيئة
+        repl_slug = os.environ.get('REPL_SLUG')
+        repl_owner = os.environ.get('REPL_OWNER')
+        replit_url = os.environ.get('REPLIT_DEV_DOMAIN')
+        render_url = os.environ.get('RENDER_EXTERNAL_URL')
+
+        webhook_url = None
+
+        if replit_url:
+            webhook_url = f"https://{replit_url}/{BOT_TOKEN}"
+        elif repl_slug and repl_owner:
+            webhook_url = f"https://{repl_slug}.{repl_owner}.replit.app/{BOT_TOKEN}"
+        elif render_url:
+            webhook_url = f"{render_url}/{BOT_TOKEN}"
+        else:
+            print("⚠️ No hosting URL found, trying polling mode...")
+            return False
+
+        result = bot.set_webhook(url=webhook_url)
+
+        if result:
+            print(f"✅ Webhook set successfully!")
+            print(f"📡 URL: {webhook_url}")
+            return True
+        
+        return False
+
+    except Exception as e:
+        print(f"❌ Webhook setup failed: {e}")
+        print("⚠️ Falling back to polling mode...")
+        return False
+
+def run_polling():
+    """تشغيل البوت بوضع البولينج"""
+    print("\n🔄 Starting bot in polling mode...")
+    print("💬 Bot is ready! Send /start in Telegram\n")
+    
+    try:
+        bot.infinity_polling(timeout=10, long_polling_timeout=5)
+    except Exception as e:
+        print(f"❌ Polling error: {e}")
+
+def main():
+    """الدالة الرئيسية"""
+    print("=" * 60)
+    print("🤖 Minecraft Bot Controller v3.2 ENHANCED")
+    print("=" * 60)
+    print(f"📡 Server: {config.get('server', 'host')}:{config.get('server', 'port')}")
+    print(f"🤖 Bot Username: {config.get('bot', 'name')}")
+    print(f"👥 Admin IDs: {ADMIN_IDS}")
+    print(f"🎮 Mineflayer: {'✅ Available' if MINEFLAYER_AVAILABLE else '❌ Not installed'}")
+    print(f"🔄 Auto-Reconnect: {'✅ Enabled' if controller.auto_reconnect else '❌ Disabled'}")
+    print(f"⏱️  Reconnect Delay: {controller.reconnect_delay}s")
+    print(f"🔢 Max Reconnect Attempts: {controller.max_reconnect_attempts}")
+    print("=" * 60)
+
+    if not MINEFLAYER_AVAILABLE:
+        print("\n⚠️ WARNING: Mineflayer not installed!")
+        print("📝 Run in Shell: npm install mineflayer\n")
+
+    print("\n⏳ Setting up bot...")
+    webhook_success = setup_webhook()
+
+    if webhook_success:
+        print("✅ Webhook mode activated!")
+        print("\n🌐 Starting Flask server...")
+        print("💬 Bot is ready! Send /start in Telegram\n")
+        
+        # تشغيل Flask
+        port = int(os.environ.get('PORT', 5000))
+        app.run(host='0.0.0.0', port=port, debug=False)
+    else:
+        print("⚠️ Webhook failed, using polling mode instead")
+        
+        # تشغيل Flask في thread منفصل
+        def run_flask():
+            port = int(os.environ.get('PORT', 5000))
+            app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
+        
+        flask_thread = threading.Thread(target=run_flask, daemon=True)
+        flask_thread.start()
+        
+        time.sleep(2)
+        
+        # تشغيل البوت بوضع البولينج
+        run_polling()
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n\n🛑 Bot stopped by user")
+        controller.stop_minecraft_bot()
+        sys.exit(0)
+    except Exception as e:
+        print(f"\n❌ Fatal error: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
